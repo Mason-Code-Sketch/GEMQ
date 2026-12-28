@@ -77,7 +77,7 @@ class MCMoeGPTQWeightQuantizer(nn.Module):
         inp = math.sqrt(2. / self.nsamples) * inp.float()
         self.H += inp.matmul(inp.t())  # (num_dim, num_dim)
 
-    def find_params(self, x):
+    def find_params(self, x, *, batched=False):
         """
         Find quantization parameters (scales zero-points, and max_int) for a tensor.
         """
@@ -93,9 +93,9 @@ class MCMoeGPTQWeightQuantizer(nn.Module):
         min_val = torch.minimum(x.amin(dim=1, keepdim=True), tmp)  # (N_filter,1)
         max_val = torch.maximum(x.amax(dim=1, keepdim=True), tmp)  # (N_filter,1)
         
-        tmp = (min_val == 0) & (max_val == 0)
-        min_val[tmp] = -1
-        max_val[tmp] = +1
+        empty = (min_val == 0) & (max_val == 0)
+        min_val[empty] = -1
+        max_val[empty] = +1
 
         scales = (max_val - min_val) / max_int  # (N_filter,1)
         zeros = -min_val / scales  # (N_filter,1)
@@ -105,6 +105,14 @@ class MCMoeGPTQWeightQuantizer(nn.Module):
 
             best = torch.full([x.shape[0]], float("inf"), device=x.device, dtype=x.dtype)
             factors = _search_factors(x, self.mcmoe_rules)
+            if batched:
+                from gemq.quantizers.accelerated import batched_grid
+                scales, zeros, max_int = batched_grid(
+                    x, min_val, max_val, max_int, factors, scales, zeros
+                )
+                scales[empty] = 1
+                zeros[empty] = 0
+                return scales, zeros, max_int
             for p in factors:
                 minv = p * min_val
                 maxv = p * max_val
@@ -289,7 +297,7 @@ class GPTQWeightQuantizer(nn.Module):
         inp = math.sqrt(2. / self.nsamples) * inp.float()
         self.H += inp.matmul(inp.t())  # (num_dim, num_dim)
 
-    def find_params(self, x):
+    def find_params(self, x, *, batched=False):
         """
         Find quantization parameters (scales zero-points, and max_int) for a tensor.
         """
@@ -304,9 +312,9 @@ class GPTQWeightQuantizer(nn.Module):
         min_val = torch.minimum(x.amin(dim=1, keepdim=True), tmp)  # (N_filter,1)
         max_val = torch.maximum(x.amax(dim=1, keepdim=True), tmp)  # (N_filter,1)
         
-        tmp = (min_val == 0) & (max_val == 0)
-        min_val[tmp] = -1
-        max_val[tmp] =  1
+        empty = (min_val == 0) & (max_val == 0)
+        min_val[empty] = -1
+        max_val[empty] =  1
 
         scales = (max_val - min_val).clamp(min=1e-5) / max_int  # (N_filter,1)
         zeros = -min_val / scales  # (N_filter,1)
@@ -318,6 +326,14 @@ class GPTQWeightQuantizer(nn.Module):
 
             best = torch.full([x.shape[0]], float("inf"), device=x.device, dtype=x.dtype)
             factors = _search_factors(x, self.mcmoe_rules)
+            if batched:
+                from gemq.quantizers.accelerated import batched_grid
+                scales, zeros, max_int = batched_grid(
+                    x, min_val, max_val, max_int, factors, scales, zeros
+                )
+                scales[empty] = 1
+                zeros[empty] = 0
+                return scales, zeros, max_int
             for p in factors:
                 minv = p * min_val
                 maxv = p * max_val

@@ -77,6 +77,25 @@ To generate the configs from scratch, follow the steps below.
 
 Simply run `scripts/quantize_<model>.sh` for model quantization. Please refer to the script for the detailed available options.
 
+Use `--skip_ppl` to omit both pre- and post-refit perplexity, or set
+`GEMQ_SKIP_PPL=1` in the three quantization wrappers below. Default PPL behavior
+is unchanged. Router fine-tuning, saving and optional downstream evaluation
+remain independent. Do not combine it with `--eval_real_quant` or `--eval_fp`.
+
+For `--mode layer_grads`, `--activation_grads_only`
+keeps backward hooks on all layer outputs while avoiding unused parameter
+gradients. All options are opt-in.
+
+For DeepSeek-V2-Lite, Qwen3-MoE and Mixtral, set `GEMQ_FAST_GPTQ=1` when
+running the quantization script, or add `--fast_gptq` to `python -m gemq.quantize`.
+Use `CUDA_VISIBLE_DEVICES=0,1` for two GPUs. Calibration stays on the first GPU.
+Independent projections are solved on the visible GPUs. The fast path uses
+aligned 128-column groups and retains the reference solver for other layouts.
+Mixtral keeps its 101-point grid for multibit projections and skips within-block
+compensation at 1–3 bits. Omit the flag for the reference path.
+Run `python -m pytest -q tests/test_fast_gptq.py` on the target machine to
+compare codes, grids, weights and tiny decoder outputs before benchmarking.
+
 The evaluation code runs automatically after quantization. If you want to evaluate the model on downstream tasks, please ensure that [lm-evaluation-harness](https://github.com/EleutherAI/lm-evaluation-harness) is installed.
 
 Quantized models will be saved under `results`.

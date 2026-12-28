@@ -62,6 +62,12 @@ data_args=(--calib_dataset "$calib_dataset" --nsamples "$nsamples" --seqlen "$se
 
 bpe_int=$(printf "%.0f" "$bpe")
 quant_args=(--quantizer "$quantizer" --expert_wbits "$bpe_int" --groupsize 128 --mse --reproduce_mcmoe)
+if [[ "${GEMQ_FAST_GPTQ:-0}" == "1" ]]; then
+    quant_args+=(--fast_gptq)
+fi
+if [[ "${GEMQ_SKIP_PPL:-0}" == "1" ]]; then
+    quant_args+=(--skip_ppl)
+fi
 if [[ "${mixed_prec}" == "true" ]]; then
     qtype="$(basename "$(dirname "$bit_cfg")")"
     quant_args+=(--mixed --bit_cfg "$bit_cfg")

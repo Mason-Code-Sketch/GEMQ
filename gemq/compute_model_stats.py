@@ -257,15 +257,22 @@ def compute_layer_grads(model, dataloader, args):
 
     # accumulate gradients
     model.zero_grad()
-    for data in tqdm(dataloader, desc="Computing gradients"):
-        x = data[0].cuda()
-        outputs = model(input_ids=x, labels=x)
-        loss = outputs.loss
-        loss.backward()
-
-    # remove hooks
-    for handle in handles:
-        handle.remove()
+    trainable = []
+    if getattr(args, "activation_grads_only", False):
+        trainable = [p for p in model.parameters() if p.requires_grad]
+        model.requires_grad_(False)
+        handles.append(model.get_input_embeddings().register_forward_hook(
+            lambda module, inputs, output: output.requires_grad_(True)
+        ))
+    try:
+        for data in tqdm(dataloader, desc="Computing gradients"):
+            x = data[0].cuda()
+            model(input_ids=x, labels=x).loss.backward()
+    finally:
+        for handle in handles:
+            handle.remove()
+        for parameter in trainable:
+            parameter.requires_grad_(True)
 
     # combine results of each layer
     for i in range(len(layers)):
@@ -662,6 +669,10 @@ def parse_args():
     parser.add_argument(
         "--seed", type=int, default=0,
         help="Seed for sampling the calibration data"
+    )
+    parser.add_argument(
+        "--activation_grads_only", action="store_true",
+        help="Record layer-output gradients without allocating unused weight gradients.",
     )
     parser.add_argument(
         "--forward_batch_size", type=int, default=1,

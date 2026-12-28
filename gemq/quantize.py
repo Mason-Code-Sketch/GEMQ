@@ -4,6 +4,7 @@ import time
 import gc
 import json
 import pickle
+from contextlib import ExitStack
 from functools import partial
 from tqdm import tqdm
 
@@ -13,6 +14,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, logging
 from transformers.dynamic_module_utils import custom_object_save
 from hqq.models.hf.base import AutoHQQHFModel
 
+from gemq.quantizers import accelerated, calibration
 from gemq.quantizers.gptq import MCMoeGPTQWeightQuantizer, GPTQWeightQuantizer
 from gemq.utils.data_utils import get_calib_loader
 from gemq.utils.model_utils import *
@@ -144,37 +146,46 @@ def collect_fused_expert_hessians(moe_block, inputs, quantizers):
         expert_quantizers["down_proj"].add_batch(expert_activations)
 
 
+def _solve(quantizers, devices):
+    if devices:
+        yield from accelerated.solve_groups(quantizers, devices)
+    else:
+        for key, q in quantizers.items():
+            yield key, q.quantize()
+
+
 @torch.no_grad()
-def quantize_fused_expert_weights(moe_block, quantizers, args):
+def quantize_fused_expert_weights(moe_block, quantizers, args, devices=()):
     packed_states = {}
-    for expert_id, expert_quantizers in quantizers.items():
-        for projection_name, quantizer in expert_quantizers.items():
-            quantized, scales, zeros = quantizer.quantize()
-            dequantized = quantizer.dequantize(quantized, scales, zeros)
-            target = getattr(moe_block.experts, projection_name)[expert_id]
-            target.copy_(
-                dequantized.reshape_as(target).to(
-                    device=target.device,
-                    dtype=target.dtype,
+    flat = {(e, name): q for e, projections in quantizers.items() for name, q in projections.items()}
+    for (expert_id, projection_name), result in _solve(flat, devices):
+        quantizer = flat[expert_id, projection_name]
+        quantized, scales, zeros = result
+        dequantized = quantizer.dequantize(quantized, scales, zeros)
+        target = getattr(moe_block.experts, projection_name)[expert_id]
+        target.copy_(
+            dequantized.reshape_as(target).to(
+                device=target.device,
+                dtype=target.dtype,
+            )
+        )
+        if getattr(args, "real_quant", False):
+            packed_states.setdefault(expert_id, {})[projection_name] = (
+                hqq_state_from_quantized_weight(
+                    quantized,
+                    scales,
+                    zeros,
+                    tuple(target.shape),
+                    quantizer.nbits,
+                    quantizer.groupsize,
+                    target.device,
                 )
             )
-            if getattr(args, "real_quant", False):
-                packed_states.setdefault(expert_id, {})[projection_name] = (
-                    hqq_state_from_quantized_weight(
-                        quantized,
-                        scales,
-                        zeros,
-                        tuple(target.shape),
-                        quantizer.nbits,
-                        quantizer.groupsize,
-                        target.device,
-                    )
-                )
-            if args.verbose:
-                print(
-                    f"| mlp.experts.{expert_id}.{projection_name:<15} | "
-                    f"{quantizer.nbits:<3} | {quantizer.groupsize:>4} | {'fused':>9} |"
-                )
+        if args.verbose:
+            print(
+                f"| mlp.experts.{expert_id}.{projection_name:<15} | "
+                f"{quantizer.nbits:<3} | {quantizer.groupsize:>4} | {'fused':>9} |"
+            )
     return packed_states
 
 
@@ -392,12 +403,25 @@ def quantize_weights_gptq(model, dataloader, args):
     Perform mixed-precision weight-only quantization with GPTQ quantizer.
     At the end of this function, the model weights are replaced with dequantized weights in the resident model dtype.
 
-    NOTE: only supports single GPU quantization.
+    Calibrate on the current device. Optionally distribute aligned solves across GPUs.
     """
-    # disable KV cache for quantization
+    devices = ()
+    if getattr(args, "fast_gptq", False):
+        devices = tuple(torch.device("cuda", i) for i in range(torch.cuda.device_count()))
+        if not devices:
+            raise RuntimeError("Fast GPTQ requires a visible CUDA device")
+        owner = torch.cuda.current_device()
+        devices = (devices[owner],) + devices[:owner] + devices[owner + 1:]
+
     use_cache = model.config.use_cache
     model.config.use_cache = False
+    try:
+        return _quantize_layers(model, dataloader, args, devices)
+    finally:
+        model.config.use_cache = use_cache
 
+
+def _quantize_layers(model, dataloader, args, devices):
     # build a bit allocation config for each Linear module
     bit_cfg = build_alloc_cfg(model, args)
     model_type = NAME_TO_MODEL[args.model_name]
@@ -452,22 +476,7 @@ def quantize_weights_gptq(model, dataloader, args):
             # collect quantized modules for real quantization saving
             quant_modules[f"{i}.{name}"] = m
 
-        # update Hessian using a batch of input data for each linear module
-        def update_hessian_hook(m, x, y, quantizer):
-            x = x[0].detach()
-            quantizer.add_batch(x)
-
-        handles = []
-        for name in named_linears:
-            if name not in quantizers:
-                continue
-            handles.append(
-                named_linears[name].register_forward_hook(
-                    partial(update_hessian_hook, quantizer=quantizers[name])
-                )
-            )
         fused_quantizers = None
-        fused_handle = None
         if fused_experts:
             fused_quantizers = build_fused_expert_quantizers(
                 moe_block,
@@ -476,33 +485,31 @@ def quantize_weights_gptq(model, dataloader, args):
                 ),
                 args,
             )
-            fused_handle = moe_block.register_forward_pre_hook(
-                partial(collect_fused_expert_hessians, quantizers=fused_quantizers)
-            )
-        for j in range(args.nsamples):
-            batch_inps = inps[j: j+1]
-            outs[j] = get_decoder_hidden_states(
-                layer(batch_inps, **layer_kwargs), batch_inps.shape
-            )
-        for h in handles:
-            h.remove()
-        if fused_handle is not None:
-            fused_handle.remove()
+        if devices:
+            calibration.collect(layer, named_linears, quantizers, moe_block, fused_quantizers,
+                                inps.split(1), layer_kwargs)
+        else:
+            with ExitStack() as hooks:
+                for name, q in quantizers.items():
+                    hooks.enter_context(named_linears[name].register_forward_hook(
+                        lambda m, x, y, q=q: q.add_batch(x[0].detach())
+                    ))
+                if fused_quantizers is not None:
+                    hooks.enter_context(moe_block.register_forward_pre_hook(
+                        partial(collect_fused_expert_hessians, quantizers=fused_quantizers)
+                    ))
+                for j in range(args.nsamples):
+                    batch = inps[j:j+1]
+                    outs[j] = get_decoder_hidden_states(layer(batch, **layer_kwargs), batch.shape)
 
         elapse = time.time() - start
         if args.verbose:
             print(f"| {'pre-quantization':<30}   {' ':<3} | {' ':>4} | {elapse:>9.2f} |")
             print("+" + "-"*57 + "+")
 
-        # quantize each linear module
-        for name, m in named_linears.items():
-            if name not in quantizers:
-                continue
-
-            # quantize
-            start = time.time()
-            Q, scales, zeros = quantizers[name].quantize()
-
+        start = time.time()
+        for name, (Q, scales, zeros) in _solve(quantizers, devices):
+            m = named_linears[name]
             # dequantize
             W = quantizers[name].dequantize(Q, scales, zeros)
 
@@ -520,21 +527,24 @@ def quantize_weights_gptq(model, dataloader, args):
             if args.verbose:
                 print(f"| {name:<30} | {quantizers[name].nbits:<3} | {quantizers[name].groupsize:>4} | {elapse:>9.2f} |")
 
+            start = time.time()
+
         if fused_quantizers is not None:
             packed_states = quantize_fused_expert_weights(
-                moe_block, fused_quantizers, args
+                moe_block, fused_quantizers, args, devices
             )
             if packed_states:
                 fused_packed_states[i] = packed_states
 
-        # compute layer outputs using quantized weights
+        del fused_quantizers
+        # Only layers with a successor need the quantized activations.
         start = time.time()
-
-        for j in range(args.nsamples):
-            batch_inps = inps[j: j+1]
-            outs[j] = get_decoder_hidden_states(
-                layer(batch_inps, **layer_kwargs), batch_inps.shape
-            )
+        if not devices or i + 1 < len(layers):
+            for j in range(args.nsamples):
+                batch_inps = inps[j: j+1]
+                outs[j] = get_decoder_hidden_states(
+                    layer(batch_inps, **layer_kwargs), batch_inps.shape
+                )
 
         elapse = time.time() - start
         if args.verbose:
@@ -551,10 +561,38 @@ def quantize_weights_gptq(model, dataloader, args):
         gc.collect()
         torch.cuda.empty_cache()
 
-    model.config.use_cache = use_cache  # restore
-
     model.config.gemq_grid_storage_dtype = "float16"
     return quant_modules, fused_packed_states
+
+
+def refit_and_evaluate(model, tokenizer, dataloader, args, ledger):
+    """PPL is diagnostic only. Router placement and training do not depend on it."""
+    def ppl(name, *, offload=False):
+        with ledger.component(name):
+            evaluate_perplexity(model, tokenizer, ["wikitext2", "c4"], args.model_name,
+                                offload=offload, dataset_root=args.dataset_root)
+
+    if args.finetune_routers:
+        with ledger.component("prepare_router_ft"):
+            model = dispatch_model_to_all_devices(model)
+        if not args.skip_ppl:
+            print("Evaluating quantized model before fine-tuning ...")
+            ppl("evaluation_gptq")
+        with ledger.component("ft_routers"):
+            print("Fine-tuning routers ...")
+            finetune_routers(model, dataloader, args)
+
+    model.eval()
+    if not args.skip_ppl:
+        print("Evaluating model ...")
+        if args.eval_downstream and not args.finetune_routers:
+            with ledger.component("prepare_evaluation"):
+                model = dispatch_model_to_all_devices(model)
+        if args.eval_downstream or args.finetune_routers:
+            ppl("evaluation_router_ft")
+        else:
+            ppl("evaluation", offload=True)
+    return model
 
 
 def parse_args():
@@ -660,6 +698,10 @@ def parse_args():
         help="Groupsize to use for quantization"
     )
     
+    parser.add_argument(
+        "--fast_gptq", action="store_true",
+        help="Use grouped calibration and aligned GPTQ solves on all visible CUDA devices"
+    )
     # quantizer-specific args
     parser.add_argument(
         "--blocksize", type=int, default=128,
@@ -710,6 +752,10 @@ def parse_args():
 
     # evaluation args
     parser.add_argument(
+        "--skip_ppl", action="store_true",
+        help="Skip pre/post-refit PPL. Downstream evaluation remains independently opt-in.",
+    )
+    parser.add_argument(
         "--eval_downstream", action="store_true",
         help="Whether to run evaluation on downstream tasks"
     )
@@ -757,6 +803,8 @@ def parse_args():
     )
     
     args = parser.parse_args()
+    if args.skip_ppl and (args.eval_real_quant or args.eval_fp):
+        parser.error("--skip_ppl conflicts with --eval_real_quant and --eval_fp")
     if args.actorder or args.static_groups:
         parser.error("actorder and static_groups are not implemented by GEMQ")
     if args.seqlen < 2 or args.nsamples < 1 or args.blocksize < 1:
@@ -816,51 +864,7 @@ if __name__ == "__main__":
                     model, dataloader, args
                 )
 
-        if args.finetune_routers:
-            with resource_ledger.component("prepare_router_ft"):
-                model = dispatch_model_to_all_devices(model)
-
-            with resource_ledger.component("evaluation_gptq"):
-                print("Evaluating quantized model before fine-tuning ...")
-                evaluate_perplexity(
-                    model,
-                    tokenizer,
-                    ["wikitext2", "c4"],
-                    args.model_name,
-                    offload=False,
-                    dataset_root=args.dataset_root,
-                )
-
-            with resource_ledger.component("ft_routers"):
-                print("Fine-tuning routers ...")
-                finetune_routers(model, dataloader, args)
-
-        print("Evaluating model ...")
-        model.eval()
-        if args.eval_downstream or args.finetune_routers:
-            if not args.finetune_routers:
-                with resource_ledger.component("prepare_evaluation"):
-                    model = dispatch_model_to_all_devices(model)
-
-            with resource_ledger.component("evaluation_router_ft"):
-                evaluate_perplexity(
-                    model,
-                    tokenizer,
-                    ["wikitext2", "c4"],
-                    args.model_name,
-                    offload=False,
-                    dataset_root=args.dataset_root,
-                )
-        else:
-            with resource_ledger.component("evaluation"):
-                evaluate_perplexity(
-                    model,
-                    tokenizer,
-                    ["wikitext2", "c4"],
-                    args.model_name,
-                    offload=True,
-                    dataset_root=args.dataset_root,
-                )
+        model = refit_and_evaluate(model, tokenizer, dataloader, args, resource_ledger)
 
         if args.fake_save_path:
             with resource_ledger.component("checkpoint_fake_quant"):
