@@ -183,3 +183,61 @@ def test_group_sizes_and_no_mse(groupsize):
     expected = deepcopy(q).quantize()
     actual = dict(accelerated.solve_groups({"w": q}, [torch.device("cpu")]))["w"]
     assert all(torch.equal(u, v) for u, v in zip(actual, expected))
+
+
+@pytest.mark.parametrize("fused,count", [(True, 8), (False, 64)])
+def test_complete_expert_placement(fused, count):
+    """Exercise the real scheduler with lightweight stand-ins for large matrices."""
+    def quantizer(h):
+        return SimpleNamespace(H=h, percdamp=.01, blocksize=128, groupsize=128,
+                               columns=128, nbits=2, grid_dtype=torch.float16)
+
+    def placement(job, device, *, parallel):
+        return [(key, device.index) for group in job for key, _ in group]
+
+    qs = {}
+    if not fused:
+        qs["self_attn.o_proj"] = quantizer(object())
+    experts = []
+    for e in range(count):
+        if fused:
+            keys = [(e, "gate_up_proj"), (e, "down_proj")]
+        else:
+            keys = [f"mlp.experts.{e}.{proj}_proj" for proj in ("gate", "up", "down")]
+        experts.append(keys)
+        h = object()
+        for key in keys[:-1]:
+            qs[key] = quantizer(h)
+        qs[keys[-1]] = quantizer(object())
+    with patch.object(accelerated, "_worker", placement):
+        rows = list(accelerated.solve_groups(qs, [torch.device("cpu", i) for i in (0, 1)]))
+    by_key = dict(rows)
+    assert len(rows) == len(qs) and by_key.keys() == qs.keys()
+    assignments = [{by_key[k] for k in keys} for keys in experts]
+    assert assignments.count({0}) == assignments.count({1}) == count // 2
+
+
+@pytest.mark.parametrize("fused", [False, True])
+@torch.no_grad()
+def test_complete_experts_preserve_codes_and_grids(fused):
+    torch.manual_seed(37)
+    qs = {}
+    for e, bits in enumerate((1, 2, 3)):
+        h = torch.randn(160, 128)
+        for name in (("gate_up_proj", "down_proj") if fused else ("gate_proj", "up_proj", "down_proj")):
+            key = (e, name) if fused else f"mlp.experts.{e}.{name}"
+            q = MC(torch.randn(8, 128), nbits=bits, groupsize=128,
+                   grid_dtype=torch.float16, mcmoe_rules=fused)
+            if name == "up_proj":
+                q.H = qs[f"mlp.experts.{e}.gate_proj"].H
+            else:
+                q.add_batch(h if name != "down_proj" else torch.randn_like(h))
+            qs[key] = q
+    expected = dict(accelerated.solve_groups(qs, [torch.device("cpu")]))
+    with patch.object(accelerated, "inverse_hessian_factor", wraps=accelerated.inverse_hessian_factor) as factors:
+        actual = dict(accelerated.solve_groups(qs, [torch.device("cpu")] * 2))
+    assert factors.call_count == 6
+    assert actual.keys() == expected.keys()
+    for key, result in actual.items():
+        assert all(torch.equal(x, y) for x, y in zip(result, expected[key], strict=True))
+        assert torch.equal(qs[key].dequantize(*result), qs[key].dequantize(*expected[key]))

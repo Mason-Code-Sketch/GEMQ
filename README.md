@@ -95,7 +95,10 @@ Use `CUDA_VISIBLE_DEVICES=0,1` for two GPUs. Calibration stays on the first GPU.
 With `--fast_gptq`, use `--gptq_batch_size N` to batch calibration and layer
 propagation. N defaults to 1 and must divide the number of windows. This setting
 leaves the Router batch size unchanged.
-Independent projections are solved on the visible GPUs. The fast path uses
+Multi-GPU GPTQ assigns complete experts round-robin to the visible GPUs.
+Each expert's gate, up and down projections stay together. Projections with
+the same calibration inputs still share a Hessian factorization. Non-expert
+projections are scheduled by Hessian group. The fast path uses
 aligned 128-column groups and retains the reference solver for other layouts.
 Mixtral keeps its 101-point grid for multibit projections and skips within-block
 compensation at 1–3 bits. Omit the flag for the reference path.

@@ -96,19 +96,36 @@ def solve(q, factor=None):
             torch.cat(zeros, 1).reshape(-1, 1))
 
 
+def _parallel_jobs(groups):
+    """Keep an expert's distinct Hessian groups on one device, without merging them."""
+    jobs = defaultdict(list)
+    expert_names = {"experts", "shared_expert", "shared_experts"}
+    for signature, group in groups.items():
+        key = group[0][0]
+        if isinstance(key, tuple):  # Fused experts use (expert_id, projection).
+            owner = key[0]
+        elif isinstance(key, str) and expert_names.intersection(key.split(".")):
+            owner = key.rpartition(".")[0]
+        else:
+            owner = signature
+        jobs[owner].append(group)
+    return jobs.values()
+
+
 @torch.no_grad()
-def _worker(group, device, *, parallel=False):
-    # Never change the calibration owner's quantizers. Only one group per worker.
+def _worker(job, device, *, parallel=False):
     result = []
     with torch.cuda.device(device) if device.type == "cuda" else nullcontext():
-        first = group[0][1]
-        factor = inverse_hessian_factor(first.H.to(device), first.percdamp) if aligned(first) else None
-        for key, original in group:
-            q = copy(original)
-            q.W = original.W.to(device, copy=not aligned(original))
-            if factor is None:
-                q.H = original.H.to(device)
-            result.append((key, tuple(v.to(original.W.device) for v in solve(q, factor))))
+        for group in job:
+            first = group[0][1]
+            factor = inverse_hessian_factor(first.H.to(device), first.percdamp) if aligned(first) else None
+            for key, original in group:
+                q = copy(original)
+                q.W = original.W.to(device, copy=not aligned(original))
+                if factor is None:
+                    q.H = original.H.to(device)
+                result.append((key, tuple(v.to(original.W.device) for v in solve(q, factor))))
+            del factor, q
         if parallel and device.type == "cuda":
             torch.cuda.current_stream(device).synchronize()
     return result
@@ -121,15 +138,15 @@ def solve_groups(quantizers, devices):
         groups[q.H, q.percdamp, aligned(q)].append((key, q))
     if len(devices) == 1:
         for group in groups.values():
-            yield from _worker(group, devices[0])
+            yield from _worker([group], devices[0])
         return
     if devices[0].type == "cuda":
         torch.cuda.current_stream(devices[0]).synchronize()
     pending = deque()
     with ThreadPoolExecutor(len(devices)) as pool:
-        for group, device in zip(groups.values(), cycle(devices)):
+        for job, device in zip(_parallel_jobs(groups), cycle(devices)):
             if len(pending) == len(devices):
                 yield from pending.popleft().result()
-            pending.append(pool.submit(_worker, group, device, parallel=True))
+            pending.append(pool.submit(_worker, job, device, parallel=True))
         for future in pending:
             yield from future.result()
