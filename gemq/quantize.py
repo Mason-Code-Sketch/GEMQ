@@ -434,7 +434,17 @@ def _quantize_layers(model, dataloader, args, devices):
             fused_allocation = pickle.load(file)
 
     # prepare decoder inputs and kwargs for model forward
-    inps, layer_kwargs = compute_decoder_inputs(model, dataloader, args.model_name, "cuda")
+    batch_size = getattr(args, "gptq_batch_size", 1)
+    calibration_data = dataloader
+    if batch_size > 1:
+        if not devices or args.nsamples % batch_size:
+            raise ValueError("Batched GPTQ requires fast_gptq and complete batches")
+        ids = torch.cat([row[0] for row in dataloader])
+        if len(ids) != args.nsamples:
+            raise ValueError("GPTQ sample count mismatch")
+        calibration_data = [(batch, None) for batch in ids.split(batch_size)]
+    owner = devices[0] if devices else torch.device("cuda")
+    inps, layer_kwargs = compute_decoder_inputs(model, calibration_data, args.model_name, owner)
 
     # retrieve decoder blocks
     layers = get_blocks(model, args.model_name)
@@ -451,7 +461,7 @@ def _quantize_layers(model, dataloader, args, devices):
         start = time.time()
 
         # retrieve linear modules in the current block
-        layer = layers[i].to("cuda")
+        layer = layers[i].to(owner)
         named_linears = get_named_linears(layer)
         moe_block = (
             get_moe_block(layer, args.model_name)
@@ -486,8 +496,11 @@ def _quantize_layers(model, dataloader, args, devices):
                 args,
             )
         if devices:
-            calibration.collect(layer, named_linears, quantizers, moe_block, fused_quantizers,
-                                inps.split(1), layer_kwargs)
+            capture_block = moe_block
+            if batch_size > 1 and model_type == ModelType.DEEPSEEKV2 and hasattr(layer.mlp, "experts"):
+                capture_block = layer.mlp
+            calibration.collect(layer, named_linears, quantizers, capture_block, fused_quantizers,
+                                inps.split(batch_size), layer_kwargs)
         else:
             with ExitStack() as hooks:
                 for name, q in quantizers.items():
@@ -540,9 +553,8 @@ def _quantize_layers(model, dataloader, args, devices):
         # Only layers with a successor need the quantized activations.
         start = time.time()
         if not devices or i + 1 < len(layers):
-            for j in range(args.nsamples):
-                batch_inps = inps[j: j+1]
-                outs[j] = get_decoder_hidden_states(
+            for batch_inps, target in zip(inps.split(batch_size), outs.split(batch_size)):
+                target[:] = get_decoder_hidden_states(
                     layer(batch_inps, **layer_kwargs), batch_inps.shape
                 )
 
@@ -699,6 +711,10 @@ def parse_args():
     )
     
     parser.add_argument(
+        "--gptq_batch_size", type=int, default=1,
+        help="Windows per GPTQ calibration and propagation forward, independent of Router updates."
+    )
+    parser.add_argument(
         "--fast_gptq", action="store_true",
         help="Use grouped calibration and aligned GPTQ solves on all visible CUDA devices"
     )
@@ -803,6 +819,10 @@ def parse_args():
     )
     
     args = parser.parse_args()
+    if args.gptq_batch_size < 1 or args.nsamples % args.gptq_batch_size:
+        parser.error("--gptq_batch_size must be positive and divide --nsamples")
+    if args.gptq_batch_size > 1 and not args.fast_gptq:
+        parser.error("Batched GPTQ requires --fast_gptq")
     if args.skip_ppl and (args.eval_real_quant or args.eval_fp):
         parser.error("--skip_ppl conflicts with --eval_real_quant and --eval_fp")
     if args.actorder or args.static_groups:

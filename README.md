@@ -84,11 +84,17 @@ remain independent. Do not combine it with `--eval_real_quant` or `--eval_fp`.
 
 For `--mode layer_grads`, `--activation_grads_only`
 keeps backward hooks on all layer outputs while avoiding unused parameter
-gradients. All options are opt-in.
+gradients. For `--mode layer_re`, add `--parallel_stats` to split experts
+across the visible GPUs. Each worker evaluates every requested precision and
+window for its own experts. `--forward_batch_size` must divide the window count.
+All options are opt-in.
 
 For DeepSeek-V2-Lite, Qwen3-MoE and Mixtral, set `GEMQ_FAST_GPTQ=1` when
 running the quantization script, or add `--fast_gptq` to `python -m gemq.quantize`.
 Use `CUDA_VISIBLE_DEVICES=0,1` for two GPUs. Calibration stays on the first GPU.
+With `--fast_gptq`, use `--gptq_batch_size N` to batch calibration and layer
+propagation. N defaults to 1 and must divide the number of windows. This setting
+leaves the Router batch size unchanged.
 Independent projections are solved on the visible GPUs. The fast path uses
 aligned 128-column groups and retains the reference solver for other layouts.
 Mixtral keeps its 101-point grid for multibit projections and skips within-block

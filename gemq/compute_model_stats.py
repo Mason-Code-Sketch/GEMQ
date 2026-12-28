@@ -6,6 +6,9 @@ import json
 import time
 import gc
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from contextlib import nullcontext
 from functools import partial
 from tqdm import tqdm
 
@@ -297,62 +300,75 @@ def compute_fused_moe_layer_reconstruction_errors(
     forward_batch_size,
     *, mcmoe_rules=False,
 ):
-    """Score routed and optional shared experts in the native fused layout."""
-    layer_quant_loss = defaultdict(dict)
-    num_routed_experts = get_fused_num_routed_experts(moe_block)
+    """Score a native fused block on its current device."""
+    return _score_block(moe_block, block_inps, block_outs, layer_sq_grads,
+                        bit_cfg, forward_batch_size, mcmoe_rules=mcmoe_rules)
 
-    for expert_id in range(num_routed_experts + int(hasattr(moe_block, "shared_expert"))):
-        if expert_id == num_routed_experts:
-            modules = [
-                moe_block.shared_expert.gate_proj,
-                moe_block.shared_expert.up_proj,
-                moe_block.shared_expert.down_proj,
-            ]
-            original_weights = [module.weight.detach().clone() for module in modules]
-        else:
-            original_weights = [
-                moe_block.experts.gate_up_proj[expert_id].detach().clone(),
-                moe_block.experts.down_proj[expert_id].detach().clone(),
-            ]
 
-        for bitwidth in bit_cfg:
-            try:
-                if expert_id == num_routed_experts:
-                    quantized_weights = [
-                        MCMoeRTNWeightQuantizer(weight, nbits=bitwidth, mcmoe_rules=mcmoe_rules).quantize()
-                        for weight in original_weights
-                    ]
-                    for module, quantized_weight in zip(modules, quantized_weights):
-                        module.weight.copy_(quantized_weight)
-                else:
-                    quantized_gate_up = MCMoeRTNWeightQuantizer(
-                        original_weights[0], nbits=bitwidth, mcmoe_rules=mcmoe_rules
-                    ).quantize()
-                    quantized_down = MCMoeRTNWeightQuantizer(
-                        original_weights[1], nbits=bitwidth, mcmoe_rules=mcmoe_rules
-                    ).quantize()
-                    moe_block.experts.gate_up_proj[expert_id].copy_(quantized_gate_up)
-                    moe_block.experts.down_proj[expert_id].copy_(quantized_down)
+def _expert_weights(block, model_name):
+    if has_fused_experts(block):
+        tensors = list(zip(block.experts.gate_up_proj.unbind(), block.experts.down_proj.unbind()))
+        shared = getattr(block, "shared_expert", None)
+        if shared is not None:
+            tensors.append((shared.gate_proj.weight, shared.up_proj.weight, shared.down_proj.weight))
+        return tensors
+    names = get_sublinear_names(model_name)
+    experts = list(block.experts)
+    if len(get_all_expert_names(model_name)) > len(experts):
+        experts.append(get_shared_expert_block(block, model_name))
+    return [tuple(getattr(expert, name).weight for name in names) for expert in experts]
 
-                loss = 0.0
-                for start in range(0, block_inps.shape[0], forward_batch_size):
-                    end = start + forward_batch_size
-                    quant_block_outs = moe_block(block_inps[start:end])
-                    loss += (
-                        layer_sq_grads[start:end]
-                        * (block_outs[start:end].double() - quant_block_outs.double()).pow(2)
-                    ).sum().item()
-                layer_quant_loss[expert_id][bitwidth] = loss
 
-            finally:
-                if expert_id == num_routed_experts:
-                    for module, original_weight in zip(modules, original_weights):
-                        module.weight.copy_(original_weight)
-                else:
-                    moe_block.experts.gate_up_proj[expert_id].copy_(original_weights[0])
-                    moe_block.experts.down_proj[expert_id].copy_(original_weights[1])
+@torch.inference_mode()
+def _score_block(block, inputs, outputs, weights, bits, batch, *, model_name=None,
+                 mcmoe_rules=False, devices=None):
+    """Shard experts, keeping every window and bit on the same worker per expert."""
+    devices = devices or [inputs.device]
+    count = len(_expert_weights(block, model_name))
+    devices = devices[:count]
+    # Finish copying before the owner starts mutating its own expert weights.
+    replicas = [block] + [deepcopy(block).to(d) for d in devices[1:]]
+    if len(devices) > 1 and inputs.is_cuda:
+        for device in devices:
+            torch.cuda.current_stream(device).synchronize()
 
-    return layer_quant_loss
+    @torch.inference_mode()
+    def worker(rank):
+        device = devices[rank]
+        with torch.cuda.device(device) if device.type == "cuda" else nullcontext():
+            local = replicas[rank]
+            projections = _expert_weights(local, model_name)
+            x, y, g = (t.to(device) for t in (inputs, outputs, weights))
+            scores = {}
+            for index in range(rank, count, len(devices)):
+                params = projections[index]
+                original = [p.clone() for p in params]
+                scores[index] = {}
+                try:
+                    for bit in bits:
+                        for dst, src in zip(params, original):
+                            dst.copy_(MCMoeRTNWeightQuantizer.normal_quantize(
+                                src, 128, bit, mcmoe_rules=mcmoe_rules))
+                        loss = g.new_zeros((), dtype=torch.float64)
+                        for start in range(0, len(x), batch):
+                            part = slice(start, start + batch)
+                            prediction = local(x[part])
+                            if isinstance(prediction, (tuple, list)):
+                                prediction = prediction[0]
+                            loss += (g[part] * (y[part].double() - prediction.double()).square()).sum()
+                        scores[index][bit] = loss.item()
+                finally:
+                    for dst, src in zip(params, original):
+                        dst.copy_(src)
+            if device.type == "cuda":
+                torch.cuda.current_stream(device).synchronize()
+            return scores
+
+    if len(devices) == 1:
+        return worker(0)
+    with ThreadPoolExecutor(len(devices)) as pool:
+        scores = {i: row for shard in pool.map(worker, range(len(devices))) for i, row in shard.items()}
+    return {i: scores[i] for i in range(count)}
 
 
 @torch.inference_mode()
@@ -449,8 +465,13 @@ def compute_faster_layer_re(model, dataloader, args):
     # get model-specific info
     model_name = args.model_name
     model_type = NAME_TO_MODEL[model_name]
-    sublinear_names = get_sublinear_names(model_name)  # e.g., ["gate_proj", "up_proj", "down_proj"]
     fwd_bsz = args.forward_batch_size
+    if fwd_bsz < 1 or num_samples % fwd_bsz:
+        raise ValueError("forward_batch_size must divide the window count")
+    devices = None
+    if getattr(args, "parallel_stats", False):
+        devices = [torch.device("cuda", i) for i in range(torch.cuda.device_count())]
+    bit_cfg = list(map(int, args.wbits.split(",")))
 
     # retrieve decoder blocks
     layers = get_blocks(model, model_name)
@@ -511,7 +532,6 @@ def compute_faster_layer_re(model, dataloader, args):
             continue
 
 
-        named_linears = get_named_linears(layer)
         moe_block = get_moe_block(layer, model_name)
 
         # get unquantized layer outputs and moe block in/outs
@@ -526,75 +546,12 @@ def compute_faster_layer_re(model, dataloader, args):
         block_outs = torch.cat(block_outs, dim=0)  # (num_samples, seqlen, hidden_size)
         handle.remove()
 
-        if has_fused_experts(moe_block):
-            bit_cfg = list(map(int, args.wbits.split(",")))
-            layer_sq_grads = layer_output_grads[i].squeeze(1).double().pow(2).to("cuda")
-            quant_loss[i] = compute_fused_moe_layer_reconstruction_errors(
-                moe_block,
-                block_inps,
-                block_outs,
-                layer_sq_grads,
-                bit_cfg,
-                fwd_bsz, mcmoe_rules=model_type == ModelType.MIXTRAL,
-            )
-            inps, outs = outs, inps
-            layers[i] = layer.to("cpu")
-            gc.collect()
-            torch.cuda.empty_cache()
-            continue
-
-        # compute expert quantization errors
-        bit_cfg = list(map(int, args.wbits.split(",")))  # e.g., [1, 2, 3]
-        expert_names = get_all_expert_names(model_name)  # NOTE: shared expert always at the end
-
-        # register a quantizer for each expert linear at each bitwidth
-        quantizers = {}
-        for e, expert_name in enumerate(expert_names):
-            quantizers[e] = {}
-            for b in bit_cfg:
-                quantizers[e][b] = {}
-                for l, lname in enumerate(sublinear_names):
-                    m = named_linears[f"{expert_name}.{lname}"]
-                    quantizers[e][b][l] = MCMoeRTNWeightQuantizer(
-                        m.weight.data, nbits=b, mcmoe_rules=model_type == ModelType.MIXTRAL
-                    )
-
-        # compute reconstruction errors of block output caused by quantization (perturbation)
-        layer_sq_grads = layer_output_grads[i].squeeze(1).double().pow(2).to("cuda")  # (nsamples, seqlen, hidden_size)
-        layer_quant_loss = defaultdict(dict)
-        for e, expert_name in enumerate(expert_names):
-            # cache unquantized weights
-            if "shared" in expert_name:
-                org_sd = get_shared_expert_block(moe_block, model_name).state_dict()
-            else:
-                org_sd = moe_block.experts[e].state_dict()
-
-            # for each bitwidth
-            for b in bit_cfg:
-                # quantize the whole expert in-place
-                for l, lname in enumerate(sublinear_names):
-                    m = named_linears[f"{expert_name}.{lname}"]
-                    m.weight.data = quantizers[e][b][l].quantize()
-
-                # compute output changes (weighted sum squared errors)
-                loss = 0
-                for j in range(num_samples // fwd_bsz):
-                    weights = layer_sq_grads[j * fwd_bsz:(j + 1) * fwd_bsz]
-                    quant_block_outs = moe_block(block_inps[j * fwd_bsz:(j + 1) * fwd_bsz])  # (bsz, seqlen, hidden_size)
-                    # NOTE: for model that outputs a tuple
-                    if isinstance(quant_block_outs, (list, tuple)):
-                        quant_block_outs = quant_block_outs[0]
-                    loss += (weights * (block_outs[j * fwd_bsz:(j + 1) * fwd_bsz].double() - quant_block_outs.double()).pow(2)).sum().item()
-                layer_quant_loss[e][b] = loss
-
-                # restore unquantized weights
-                if "shared" in expert_name:
-                    get_shared_expert_block(moe_block, model_name).load_state_dict(org_sd)
-                else:
-                    moe_block.experts[e].load_state_dict(org_sd)
-
-        # store layer results
-        quant_loss[i] = layer_quant_loss
+        layer_sq_grads = layer_output_grads.pop(i).squeeze(1).to(block_inps.device).double().square_()
+        quant_loss[i] = _score_block(
+            moe_block, block_inps, block_outs, layer_sq_grads, bit_cfg, fwd_bsz,
+            model_name=model_name, mcmoe_rules=model_type == ModelType.MIXTRAL, devices=devices,
+        )
+        del block_inps, block_outs, layer_sq_grads
 
         # update buffers
         inps, outs = outs, inps
@@ -673,6 +630,10 @@ def parse_args():
     parser.add_argument(
         "--activation_grads_only", action="store_true",
         help="Record layer-output gradients without allocating unused weight gradients.",
+    )
+    parser.add_argument(
+        "--parallel_stats", action="store_true",
+        help="Score disjoint experts concurrently on all visible GPUs."
     )
     parser.add_argument(
         "--forward_batch_size", type=int, default=1,

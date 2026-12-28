@@ -58,7 +58,7 @@ class MCMoeGPTQWeightQuantizer(nn.Module):
         if self.groupsize <= 0 or self.columns % self.groupsize:
             raise ValueError(f"Groupsize ({self.groupsize}) must divide feature dimension ({self.columns})")
 
-    def add_batch(self, inp):
+    def add_batch(self, inp, *, window_count=None):
         """
         Update Hessian matrix with the input tensor (a batch of sequences).
         """
@@ -66,7 +66,8 @@ class MCMoeGPTQWeightQuantizer(nn.Module):
         # inp (fc):   (bsz*num_seq, num_dim)
         if len(inp.shape) == 2:
             inp = inp.unsqueeze(0)
-        bsz = inp.shape[0]
+        # Routed inputs flatten the token axis and may skip whole windows.
+        bsz = inp.shape[0] if window_count is None else window_count
 
         inp = inp.reshape(-1, inp.shape[-1])  # (bsz*num_seq, num_dim)
         inp = inp.t()  # (num_dim, bsz*num_seq)
@@ -275,7 +276,7 @@ class GPTQWeightQuantizer(nn.Module):
         self.H = torch.zeros((self.columns, self.columns), device=x.device, dtype=torch.float32)
         self.nsamples = 0
 
-    def add_batch(self, inp):
+    def add_batch(self, inp, *, window_count=None):
         """
         Update Hessian matrix with the input tensor (a batch of sequences).
         """
@@ -283,7 +284,8 @@ class GPTQWeightQuantizer(nn.Module):
         # inp (fc):   (bsz*num_seq, num_dim)
         if len(inp.shape) == 2:
             inp = inp.unsqueeze(0)
-        bsz = inp.shape[0]
+        # Routed inputs flatten the token axis and may skip whole windows.
+        bsz = inp.shape[0] if window_count is None else window_count
 
         inp = inp.reshape(-1, inp.shape[-1])  # (bsz*num_seq, num_dim)
         inp = inp.t()  # (num_dim, bsz*num_seq)
